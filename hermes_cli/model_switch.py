@@ -1266,6 +1266,10 @@ def list_authenticated_providers(
         # Key by (base_url, api_key) instead of slug: names frequently
         # differ per model ("Ollama — X") while the endpoint stays the
         # same. Slug-based grouping left them as separate rows.
+        #
+        # EXCEPTION: If an entry has an explicit ``models:`` list, it's a
+        # multi-model provider that should NOT be merged with others sharing
+        # the same endpoint. Key by ``name`` instead to preserve separation.
         groups: "OrderedDict[tuple, dict]" = OrderedDict()
         for entry in custom_providers:
             if not isinstance(entry, dict):
@@ -1282,7 +1286,13 @@ def list_authenticated_providers(
                 continue
             api_key = (entry.get("api_key") or "").strip()
 
-            group_key = (api_url, api_key)
+            # If entry has explicit models list, don't merge with other entries
+            # sharing the same endpoint — use name as group key instead.
+            has_explicit_models = bool(entry.get("models"))
+            if has_explicit_models:
+                group_key = (raw_name, api_url, api_key)
+            else:
+                group_key = (api_url, api_key)
             if group_key not in groups:
                 # Strip per-model suffix so "Ollama — GLM 5.1" becomes
                 # "Ollama" for the grouped row. Em dash is the convention
@@ -1298,9 +1308,14 @@ def list_authenticated_providers(
                 # If this endpoint matches the currently active one, use
                 # ``current_provider`` as the slug so picker-driven switches
                 # route through the live credential pipeline.
+                #
+                # EXCEPTION: If the entry has explicit ``models:``, it's a
+                # distinct provider that should keep its own slug — don't
+                # collapse it to current_provider.
                 if (
                     current_base_url
                     and api_url == current_base_url.strip().rstrip("/")
+                    and not has_explicit_models
                 ):
                     slug = current_provider or custom_provider_slug(display_name)
                 else:
@@ -1373,6 +1388,48 @@ def list_authenticated_providers(
             })
             seen_slugs.add(slug.lower())
             _section4_emitted_slugs.add(slug.lower())
+
+    # --- 5. Dynamic "custom" provider ---
+    # If the current provider is "custom" and we have CUSTOM_API_KEY + base_url,
+    # fetch models dynamically from the /models endpoint. This enables NVIDIA
+    # Inference API and other OpenAI-compatible endpoints to show their full
+    # model catalogs in the picker.
+    #
+    # SKIP this dynamic probe if we already have custom_providers entries for
+    # this endpoint — the user has explicitly configured their model groups
+    # and doesn't need/want a catch-all "Custom Endpoint" row.
+    has_custom_entries_for_endpoint = any(
+        slug.startswith("custom:")
+        for slug in seen_slugs
+    )
+    if (
+        current_provider == "custom"
+        and current_base_url
+        and "custom" not in seen_slugs
+        and not has_custom_entries_for_endpoint
+    ):
+        custom_api_key = (
+            os.environ.get("CUSTOM_API_KEY", "")
+            or os.environ.get("OPENAI_API_KEY", "")
+            or os.environ.get("OPENROUTER_API_KEY", "")
+        )
+        if custom_api_key:
+            try:
+                live_models = provider_model_ids("custom", force_refresh=True)
+                if live_models:
+                    results.append({
+                        "slug": "custom",
+                        "name": "Custom Endpoint",
+                        "is_current": True,
+                        "is_user_defined": True,
+                        "models": live_models[:max_models],
+                        "total_models": len(live_models),
+                        "source": "dynamic",
+                        "api_url": current_base_url,
+                    })
+                    seen_slugs.add("custom")
+            except Exception:
+                pass
 
     # Sort: current provider first, then by model count descending
     results.sort(key=lambda r: (not r["is_current"], -r["total_models"]))
